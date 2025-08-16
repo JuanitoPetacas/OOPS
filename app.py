@@ -1,111 +1,165 @@
-import os
 import time
-import requests
-from msal import ConfidentialClientApplication
-from dotenv import load_dotenv
-from datetime import datetime
-from bs4 import BeautifulSoup
+import signal
+import sys
+from config.settings import Config
+from src.services.auth_service import AuthService
+from src.services.email_service import EmailService
+from src.services.sharepoint_service import SharePointService
+from src.utils.logger import setup_logger
+from src.utils.exceptions import EmailProcessorException
 
-# ====================
-# Cargar variables de entorno
-# ====================
-load_dotenv()
-EMAIL_ACCOUNT = os.getenv("EMAIL_ACCOUNT")
-CLIENT_ID = os.getenv("CLIENT_ID")
-CLIENT_SECRET = os.getenv("CLIENT_SECRET")
-TENANT_ID = os.getenv("TENANT_ID")
-BODY_KEYWORD = os.getenv("BODY_KEYWORD", "documento de prueba")
-CHECK_INTERVAL = 10  # segundos
-SCOPES = ["https://graph.microsoft.com/.default"]
-AUTHORITY = f"https://login.microsoftonline.com/{TENANT_ID}"
+logger = setup_logger(__name__)
 
-# ====================
-# Obtener token
-# ====================
-def get_access_token():
-    app = ConfidentialClientApplication(
-        CLIENT_ID,
-        authority=AUTHORITY,
-        client_credential=CLIENT_SECRET
-    )
-    token_result = app.acquire_token_for_client(scopes=SCOPES)
-    if "access_token" not in token_result:
-        raise Exception(f"Error al obtener token: {token_result.get('error_description')}")
-    print("🔹 Token truncado:", token_result['access_token'][:50], "...")
-    return token_result['access_token']
+# Variable global para controlar la ejecución
+running = True
 
-# ====================
-# Revisar Inbox por body
-# ====================
-def check_email_body(token, keyword):
-    url = f"https://graph.microsoft.com/v1.0/users/{EMAIL_ACCOUNT}/mailFolders/Inbox/messages"
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "ConsistencyLevel": "eventual"
-    }
-    params = {
-        "$top": 10,
-        "$orderby": "receivedDateTime desc"
-    }
-    resp = requests.get(url, headers=headers, params=params)
-    print("🔹 Inbox status:", resp.status_code)
-    messages = resp.json().get("value", [])
-    for msg in messages:
-        body_content = msg.get("body", {}).get("content", "").lower()
-        if keyword.lower() in body_content:
-            print(f"📩 Correo encontrado: {msg['subject']} | Recibido: {msg['receivedDateTime']}")
-            return msg
-    return None
 
-# ====================
-# Extraer link de SharePoint del body HTML
-# ====================
-def extract_sharepoint_link(html_content):
-    soup = BeautifulSoup(html_content, "html.parser")
-    for a in soup.find_all("a", href=True):
-        href = a["href"]
-        if href.lower().endswith(".pdf"):
-            return href
-    return None
+def signal_handler(signum, frame):
+    """Manejar señales de interrupción"""
+    global running
+    logger.info("🛑 Señal de interrupción recibida. Deteniendo procesador...")
+    running = False
 
-# ====================
-# Descargar archivo desde SharePoint
-# ====================
-def download_from_sharepoint(token, file_url):
-    headers = {"Authorization": f"Bearer {token}"}
-    resp = requests.get(file_url, headers=headers)
-    if resp.status_code == 200:
-        filename = file_url.split("/")[-1]
-        with open(filename, "wb") as f:
-            f.write(resp.content)
-        print(f"📄 PDF descargado: {filename}")
-        return filename
-    else:
-        print(f"⚠️ Error al descargar archivo: {resp.status_code}")
-        return None
 
-# ====================
-# Flujo principal
-# ====================
+def main():
+    """Función principal del procesador automático"""
+    global running
+
+    # Registrar manejador de señales
+    signal.signal(signal.SIGINT, signal_handler)
+    signal.signal(signal.SIGTERM, signal_handler)
+
+    logger.info("🚀 Iniciando Email Processor Automático")
+    logger.info("=" * 50)
+
+    try:
+        # Validar configuración
+        Config.validate()
+        logger.info("✅ Variables de entorno validadas")
+
+        # Mostrar configuración
+        logger.info(f"📧 Email: {Config.EMAIL_ACCOUNT}")
+        logger.info(f"🔄 Intervalo: {Config.CHECK_INTERVAL} segundos")
+        logger.info(f"📄 Identificador PDF: {Config.PDF_IDENTIFIER}")
+        logger.info(f"📁 Carpeta destino: {Config.TARGET_FOLDER}")
+        logger.info(f"🌐 SharePoint: {Config.SITE_HOSTNAME}/{Config.SITE_PATH}")
+        logger.info("=" * 50)
+
+    except ValueError as e:
+        logger.error(f"❌ Error de configuración: {e}")
+        sys.exit(1)
+
+    processed_emails = set()
+    retry_count = 0
+    max_retries = 3
+
+    while running and retry_count < max_retries:
+        try:
+            # Inicializar servicios
+            logger.info("🔧 Inicializando servicios...")
+            auth_service = AuthService()
+            token = auth_service.get_access_token()
+
+            email_service = EmailService(token)
+            sharepoint_service = SharePointService(token)
+
+            if not sharepoint_service.initialize():
+                raise Exception("Error inicializando SharePoint service")
+
+            logger.info("✅ Servicios inicializados correctamente")
+            logger.info(f"🔄 Monitoreando emails... (Ctrl+C para detener)")
+
+            # Reset retry count después de inicialización exitosa
+            retry_count = 0
+            token_refresh_counter = 0
+
+            # Loop principal de procesamiento
+            while running:
+                try:
+                    # Refrescar token cada 50 iteraciones (~1 hora si CHECK_INTERVAL=10)
+                    if token_refresh_counter >= 50:
+                        logger.info("🔄 Refrescando token de acceso...")
+                        token = auth_service.get_access_token()
+                        email_service = EmailService(token)
+                        sharepoint_service = SharePointService(token)
+                        sharepoint_service.initialize()
+                        token_refresh_counter = 0
+
+                    # Obtener email más reciente no procesado
+                    latest_email = email_service.get_latest_unprocessed_email(
+                        processed_emails
+                    )
+
+                    if latest_email:
+                        email_id = latest_email["id"]
+                        subject = latest_email.get("subject", "Sin asunto")
+                        received_time = latest_email.get("receivedDateTime")
+
+                        logger.info(f"📩 Nuevo correo: {subject}")
+                        logger.info(f"🕐 Recibido: {received_time}")
+
+                        # Extraer PDF del email
+                        pdf_link = email_service.extract_pdf_from_email(latest_email)
+
+                        if pdf_link:
+                            file_name = pdf_link.split("/")[-1].split("?")[0]
+                            logger.info(f"📄 PDF encontrado: {file_name}")
+
+                            # Obtener ID del archivo y copiarlo
+                            file_id = (
+                                sharepoint_service.get_drive_item_id_from_share_link(
+                                    pdf_link
+                                )
+                            )
+                            success = sharepoint_service.copy_file(file_id, file_name)
+
+                            if success:
+                                logger.info(f"✅ Procesamiento completado: {file_name}")
+                            else:
+                                logger.warning(f"⚠️ Error procesando: {file_name}")
+                        else:
+                            logger.info(
+                                "📧 Email sin PDF válido o identificador incorrecto"
+                            )
+
+                        # Marcar email como procesado
+                        processed_emails.add(email_id)
+                        logger.info("-" * 30)
+
+                    # Esperar antes de la siguiente verificación
+                    time.sleep(Config.CHECK_INTERVAL)
+                    token_refresh_counter += 1
+
+                except Exception as e:
+                    logger.error(f"⚠️ Error en loop de procesamiento: {e}")
+                    logger.info(
+                        f"🔄 Continuando en {Config.CHECK_INTERVAL} segundos..."
+                    )
+                    time.sleep(Config.CHECK_INTERVAL)
+
+            # Si llegamos aquí, fue detenido intencionalmente
+            logger.info("🛑 Procesador detenido por el usuario")
+            break
+
+        except Exception as e:
+            retry_count += 1
+            logger.error(f"❌ Error crítico (intento {retry_count}/{max_retries}): {e}")
+
+            if retry_count < max_retries and running:
+                wait_time = 30 * retry_count  # Espera incremental
+                logger.info(f"🔄 Reintentando en {wait_time} segundos...")
+
+                # Esperar con verificación de interrupción
+                for _ in range(wait_time):
+                    if not running:
+                        break
+                    time.sleep(1)
+            else:
+                logger.error("❌ Máximo de reintentos alcanzado")
+                break
+
+    logger.info("🏁 Email Processor finalizado")
+
+
 if __name__ == "__main__":
-    token = get_access_token()
-
-    print(f"⏳ Buscando correo con '{BODY_KEYWORD}' en el body...")
-    found_email = None
-    while not found_email:
-        found_email = check_email_body(token, BODY_KEYWORD)
-        if not found_email:
-            print(f"⏳ No se encontró correo. Reintentando en {CHECK_INTERVAL}s...")
-            time.sleep(CHECK_INTERVAL)
-
-    # Extraer link del body HTML del correo
-    html_body = found_email.get("body", {}).get("content", "")
-    file_url = extract_sharepoint_link(html_body)
-    if file_url:
-        pdf_file = download_from_sharepoint(token, file_url)
-        if pdf_file:
-            with open("log_envio_recepcion.txt", "a") as log:
-                log.write(f"{datetime.now()} | {EMAIL_ACCOUNT} | {pdf_file}\n")
-            print("✅ Log actualizado")
-    else:
-        print("⚠️ No se encontró link al PDF en el body del correo.")
+    main()
