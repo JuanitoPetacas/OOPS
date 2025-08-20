@@ -1,12 +1,12 @@
-import time
+import time 
 import signal
 import sys
+import base64
 from config.settings import Config
 from src.services.auth_service import AuthService
 from src.services.email_service import EmailService
 from src.services.sharepoint_service import SharePointService
 from src.utils.logger import setup_logger
-from src.utils.exceptions import EmailProcessorException
 
 logger = setup_logger(__name__)
 
@@ -43,13 +43,14 @@ def main():
         logger.info(f"📄 Identificador PDF: {Config.PDF_IDENTIFIER}")
         logger.info(f"📁 Carpeta destino: {Config.TARGET_FOLDER}")
         logger.info(f"🌐 SharePoint: {Config.SITE_HOSTNAME}/{Config.SITE_PATH}")
+    
+
         logger.info("=" * 50)
 
     except ValueError as e:
         logger.error(f"❌ Error de configuración: {e}")
         sys.exit(1)
 
-    processed_emails = set()
     retry_count = 0
     max_retries = 3
 
@@ -59,6 +60,7 @@ def main():
             logger.info("🔧 Inicializando servicios...")
             auth_service = AuthService()
             token = auth_service.get_access_token()
+         
 
             email_service = EmailService(token)
             sharepoint_service = SharePointService(token)
@@ -85,11 +87,8 @@ def main():
                         sharepoint_service.initialize()
                         token_refresh_counter = 0
 
-                    # Obtener email más reciente no procesado
-                    latest_email = email_service.get_latest_unprocessed_email(
-                        processed_emails
-                    )
-
+                    # Obtener email más reciente (solo uno)
+                    latest_email = email_service.get_latest_unprocessed_email()
                     if latest_email:
                         email_id = latest_email["id"]
                         subject = latest_email.get("subject", "Sin asunto")
@@ -98,32 +97,30 @@ def main():
                         logger.info(f"📩 Nuevo correo: {subject}")
                         logger.info(f"🕐 Recibido: {received_time}")
 
-                        # Extraer PDF del email
-                        pdf_link = email_service.extract_pdf_from_email(latest_email)
+                        # Extraer adjunto PDF
+                        pdf_data = email_service.extract_pdf_attachment(latest_email)
 
-                        if pdf_link:
-                            file_name = pdf_link.split("/")[-1].split("?")[0]
-                            logger.info(f"📄 PDF encontrado: {file_name}")
+                        if pdf_data:
+                            file_name = pdf_data["file_name"]
+                            file_bytes = base64.b64decode(pdf_data["contentBytes"])
 
-                            # Obtener ID del archivo y copiarlo
-                            file_id = (
-                                sharepoint_service.get_drive_item_id_from_share_link(
-                                    pdf_link
-                                )
-                            )
-                            success = sharepoint_service.copy_file(file_id, file_name)
+                            success = sharepoint_service.upload_file(file_name, file_bytes)
 
                             if success:
                                 logger.info(f"✅ Procesamiento completado: {file_name}")
+
+                                # 👉 mover correo a Procesados
+                                moved = email_service.move_to_processed(email_id)
+                                if moved:
+                                    logger.info(f"📂 Correo {email_id} movido a Procesados")
+                                else:
+                                    logger.warning(f"⚠️ No se pudo mover {email_id} a Procesados")
+
                             else:
                                 logger.warning(f"⚠️ Error procesando: {file_name}")
                         else:
-                            logger.info(
-                                "📧 Email sin PDF válido o identificador incorrecto"
-                            )
+                            logger.info("📧 Email sin PDF válido o identificador incorrecto")
 
-                        # Marcar email como procesado
-                        processed_emails.add(email_id)
                         logger.info("-" * 30)
 
                     # Esperar antes de la siguiente verificación

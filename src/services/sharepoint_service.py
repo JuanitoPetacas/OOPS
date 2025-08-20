@@ -61,54 +61,30 @@ class SharePointService:
 
         except Exception as e:
             raise SharePointException(f"Error obteniendo drive_id: {e}")
-
-    def get_drive_item_id_from_share_link(self, share_link: str) -> str:
-        """Obtener driveItem-id a partir del link de SharePoint"""
-        try:
-            encoded_link = (
-                base64.urlsafe_b64encode(share_link.encode()).decode().rstrip("=")
-            )
-            url = f"https://graph.microsoft.com/v1.0/shares/u!{encoded_link}/driveItem"
-
-            response = requests.get(url, headers=self.headers)
-            response.raise_for_status()
-
-            item = response.json()
-            file_id = item["id"]
-            logger.info(f"🔹 driveItem ID obtenido: {file_id}")
-            return file_id
-
-        except requests.RequestException as e:
-            raise SharePointException(f"Error obteniendo driveItem: {e}")
-
-    def copy_file(
-        self, file_id: str, file_name: str, target_folder_path: str = None
-    ) -> bool:
-        """Copiar archivo a carpeta destino"""
+        # Dentro de SharePointService
+    def upload_file(self, file_name: str, file_content: bytes, target_folder_path: str = None) -> bool:
+        """
+        Subir archivo directamente a SharePoint (carpeta destino).
+        """
         try:
             target_path = target_folder_path or Config.TARGET_FOLDER
-            url = f"https://graph.microsoft.com/v1.0/drives/{self.drive_id}/items/{file_id}/copy"
 
-            headers = {**self.headers, "Content-Type": "application/json"}
-            data = {
-                "parentReference": {
-                    "driveId": self.drive_id,
-                    "path": f"/{target_path}",
-                },
-                "name": file_name,
-            }
+            url = (
+                f"https://graph.microsoft.com/v1.0/sites/{self.site_id}/drives/{self.drive_id}/root:/{target_path}/{file_name}:/content"
+            )
 
-            response = requests.post(url, headers=headers, json=data)
+            headers = {**self.headers, "Content-Type": "application/pdf"}
+            response = requests.put(url, headers=headers, data=file_content)
 
-            if response.status_code in (202, 200):
-                logger.info(f"✅ Archivo '{file_name}' copiado a '{target_path}'")
+            if response.status_code in (200, 201):
+                logger.info(f"✅ Archivo '{file_name}' subido a '{target_path}' en SharePoint")
                 return True
             else:
-                logger.error(
-                    f"Error copiando archivo: {response.status_code}, {response.text}"
-                )
+                logger.error(f"❌ Error subiendo archivo: {response.status_code}, {response.text}")
                 return False
 
         except Exception as e:
-            logger.error(f"Error en copy_file: {e}")
+            logger.error(f"Error en upload_file: {e}")
             return False
+
+
